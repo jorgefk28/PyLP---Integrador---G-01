@@ -1,155 +1,354 @@
 # Compresión paralela de imágenes con MPI
 
-**Trabajo práctico integrador — Paradigmas y Lenguajes de Programación**
+Trabajo práctico integrador — Paradigmas y Lenguajes de Programación
 
-El programa divide una imagen en franjas horizontales, las reparte con MPI, las comprime con `zlib` y reconstruye la imagen sin pérdida. Corre en una PC o en varias conectadas por Tailscale.
+El programa divide una imagen en franjas horizontales, comprime cada franja en paralelo mediante MPI y `zlib`, y reconstruye la imagen sin pérdida de información. Puede ejecutarse en una sola computadora o de forma distribuida entre varias computadoras conectadas mediante Tailscale.
 
-## 1. Instalación (una sola vez)
+## 1. Requisitos
 
-Ubuntu, o WSL si se usa Windows (`wsl --install -d Ubuntu`).
+- Ubuntu, Linux Mint u otra distribución compatible con los comandos `apt` de esta guía.
+- Python 3, Open MPI, mpi4py y Pillow.
+- Para la ejecución distribuida: conexión a Internet, Tailscale y OpenSSH.
+
+Se utilizará un entorno virtual con Open MPI 5.0.10 y mpi4py 4.1.1 para mantener las mismas versiones en todos los equipos, independientemente de las versiones instaladas en el sistema operativo.
+
+Una computadora será el **nodo coordinador (PC 1)**: inicia el programa y participa en el procesamiento. Las demás serán los **nodos remotos**. La cantidad de nodos y procesos es configurable.
+
+## 2. Instalación y preparación del proyecto (una sola vez)
+
+**En todas las computadoras:**
+
+Instalar las herramientas necesarias:
 
 ```bash
 sudo apt update
-sudo apt install -y git python3 openmpi-bin libopenmpi-dev python3-mpi4py python3-pil
+sudo apt install -y git curl python3 python3-venv
 ```
 
-Todos los equipos con la misma serie de Open MPI (4.x o 5.x):
+Crear el entorno virtual en la misma ruta absoluta en todos los equipos:
 
 ```bash
-ompi_info --version
-/usr/bin/python3 -c 'from mpi4py import MPI; import PIL; print(MPI.Get_library_version())'
+sudo mkdir -p /opt/mpi-integrador
+sudo chown "$(id -u):$(id -g)" /opt/mpi-integrador
+python3 -m venv /opt/mpi-integrador
+source /opt/mpi-integrador/bin/activate
 ```
 
+Instalar las dependencias:
+
 ```bash
-mkdir -p ~/proyectos && cd ~/proyectos
+python -m pip install --upgrade pip
+python -m pip install openmpi==5.0.10 mpi4py==4.1.1 Pillow
+```
+
+Verificar la instalación:
+
+```bash
+mpirun --version
+python -c 'from mpi4py import MPI; import mpi4py, PIL; print(MPI.Get_library_version()); print(mpi4py.__version__)'
+```
+
+Todos los equipos deben mostrar Open MPI 5.0.10 y mpi4py 4.1.1.
+
+Descargar el proyecto:
+
+```bash
+mkdir -p ~/proyectos
+cd ~/proyectos
 git clone https://github.com/jorgefk28/PyLP---Integrador---G-01.git
 cd PyLP---Integrador---G-01/mpi-integrador
 ```
 
-## 2. Una PC
+Si el repositorio ya existe en esa ubicación, ingresar a la carpeta en lugar de clonarlo nuevamente. Todos los nodos deben disponer de la misma versión de `main.py` en esa ruta relativa a su directorio personal. La imagen de entrada debe estar disponible en el nodo coordinador.
+
+## 3. Ejecución en una sola computadora
+
+**Únicamente en la computadora que ejecutará el programa**, desde la carpeta `mpi-integrador`:
+
+Ejecución secuencial:
 
 ```bash
-/usr/bin/python3 main.py --baseline
-mpirun -np 4 /usr/bin/python3 main.py --compare
+/opt/mpi-integrador/bin/python main.py --baseline
 ```
 
-No requiere SSH, Tailscale ni hostfile.
-
-## 3. Varias PC (una sola vez)
-
-PC 1 lanza las ejecuciones y también procesa una parte. Las demás solo reciben procesos: no ejecutan `mpirun`.
-
-En todas las PC:
+Ejecución paralela local (ejemplo con cuatro procesos):
 
 ```bash
-sudo apt install -y openssh-server openssh-client curl
+/opt/mpi-integrador/bin/mpirun -np 4 /opt/mpi-integrador/bin/python main.py --compare
+```
+
+Modificar `-np` para elegir la cantidad de procesos, según los recursos disponibles. Para la ejecución local no se necesita Tailscale, SSH ni `hostfile`.
+
+## 4. Configuración de la ejecución distribuida (una sola vez)
+
+### 4.1. Instalar Tailscale y SSH
+
+**En todas las computadoras:**
+
+```bash
+sudo apt install -y openssh-server openssh-client
 curl -fsSL https://tailscale.com/install.sh | sh
-sudo service tailscaled start
-sudo tailscale up
-sudo service ssh start
+sudo systemctl start tailscaled
 ```
 
-Unir los equipos a la misma red de Tailscale y autorizar el tráfico entre nodos. Anotar `tailscale ip -4` y `whoami` de cada uno.
+Si Tailscale ya está instalado, omitir su instalación.
 
-En PC 1, acceso sin contraseña a cada nodo:
+**Únicamente en el nodo coordinador (o desde la cuenta administradora de la red):**
+
+1. Ingresar a [Tailscale Admin Console](https://login.tailscale.com/admin/users).
+2. Invitar a los demás participantes a la misma red de Tailscale (*tailnet*).
+3. Cada participante debe aceptar la invitación con su propia cuenta. Autorizar la comunicación entre todos los nodos del proyecto mediante las reglas de acceso de la red.
+
+**En todas las computadoras:**
 
 ```bash
-ssh-keygen -t ed25519    # solo si no existe
-ssh-copy-id usuario_pc2@100.64.0.20
-ssh-copy-id usuario_pc3@100.64.0.30
-ssh-copy-id usuario_pc4@100.64.0.40
+sudo tailscale up
+sudo systemctl start ssh.service
 ```
 
-Una entrada por nodo en `~/.ssh/config`:
+Si se solicita iniciar sesión, abrir el enlace indicado y seleccionar la red compartida. Si ya se utiliza otra tailnet, seleccionar el perfil correspondiente a la red del proyecto.
+
+Obtener y compartir con el grupo la IP de Tailscale y el nombre de usuario de Linux de cada equipo:
+
+```bash
+tailscale ip -4
+whoami
+```
+
+Verificar los equipos conectados:
+
+```bash
+tailscale status
+```
+
+Probar la comunicación con los demás nodos:
+
+```bash
+tailscale ping IP_REMOTA
+```
+
+Reemplazar `IP_REMOTA` por la IP real de cada uno de los otros equipos. Se debe recibir una respuesta `pong`.
+
+### 4.2. Configurar el firewall
+
+**En todas las computadoras que tengan UFW instalado:**
+
+```bash
+sudo ufw status
+```
+
+Si está activo, permitir el tráfico de los otros nodos a través de la interfaz de Tailscale:
+
+```bash
+sudo ufw allow in on tailscale0 from IP_REMOTA
+```
+
+Repetir con la IP real de cada otro nodo. Si UFW está inactivo o no está instalado, no es necesario configurarlo. Si se utiliza otro firewall, permitir la comunicación SSH y MPI entre los nodos autorizados. No es necesario desactivar el firewall ni abrir puertos a Internet.
+
+### 4.3. Configurar SSH sin contraseña
+
+**En todas las computadoras:**
+
+Generar una clave SSH si todavía no existe un par de claves adecuado:
+
+```bash
+ssh-keygen -t ed25519
+```
+
+Aceptar la ubicación predeterminada sin sobrescribir claves existentes. Para permitir el lanzamiento automático de procesos, utilizar una clave de pruebas sin frase de contraseña en un entorno de confianza, o configurar un agente SSH apropiado.
+
+Copiar la clave pública a cada una de las otras computadoras:
+
+```bash
+ssh-copy-id -i ~/.ssh/id_ed25519.pub USUARIO_REMOTO@IP_REMOTA
+```
+
+Reemplazar `USUARIO_REMOTO` por el nombre obtenido con `whoami` en el equipo de destino, e `IP_REMOTA` por su IP de Tailscale. Verificar la identidad del equipo al conectarse por primera vez. Durante la instalación de la clave puede solicitarse la contraseña del usuario remoto.
+
+Cada equipo debe repetir el comando para todos los demás nodos. Nunca compartir las claves privadas.
+
+### 4.4. Configurar los usuarios de SSH
+
+**En todas las computadoras:**
+
+Editar el archivo de configuración:
+
+```bash
+nano ~/.ssh/config
+```
+
+Agregar un bloque por cada otro nodo. Ejemplo con direcciones ficticias:
 
 ```sshconfig
+Host 100.64.0.10
+    User usuario_pc1
+    IdentityFile ~/.ssh/id_ed25519
+
 Host 100.64.0.20
     User usuario_pc2
     IdentityFile ~/.ssh/id_ed25519
 ```
 
+Reemplazar las IP y los usuarios por los reales, agregar los bloques necesarios y conservar las configuraciones previas que no correspondan al proyecto. Omitir el bloque del propio equipo si se desea.
+
+Guardar y establecer los permisos:
+
 ```bash
 chmod 600 ~/.ssh/config
-ssh -o BatchMode=yes 100.64.0.20 hostname
 ```
 
-Debe responder con el nombre del equipo, sin pedir contraseña, para cada nodo.
-
-En PC 1, copiar el código a los nodos remotos (misma ruta relativa al `$HOME` en todos):
+Comprobar el acceso a cada otro nodo:
 
 ```bash
-for ip in 100.64.0.20 100.64.0.30 100.64.0.40; do
-  ssh "$ip" 'mkdir -p "$HOME/proyectos/PyLP---Integrador---G-01/mpi-integrador"'
-  scp main.py imagen.jpg "$ip:proyectos/PyLP---Integrador---G-01/mpi-integrador/"
-done
+ssh -o BatchMode=yes IP_REMOTA hostname
 ```
 
-Repetir el `scp` cuando cambie `main.py`.
+El comando debe mostrar el nombre del equipo remoto sin pedir contraseña. Realizar la comprobación desde todos los nodos hacia todos los demás.
 
-En PC 1, `hostfile` con una línea por equipo, el coordinador primero:
+## 5. Configurar los nodos y procesos
+
+**Únicamente en el nodo coordinador**, desde la carpeta del proyecto:
+
+```bash
+cd ~/proyectos/PyLP---Integrador---G-01/mpi-integrador
+nano hostfile.local
+```
+
+Agregar una línea por computadora, comenzando por el coordinador. Ejemplo para tres nodos:
 
 ```text
-100.64.0.10 slots=2   # PC 1
-100.64.0.20 slots=2   # PC 2
-100.64.0.30 slots=2   # PC 3
-100.64.0.40 slots=2   # PC 4
+100.64.0.10 slots=2
+100.64.0.20 slots=2
+100.64.0.30 slots=2
 ```
 
-`slots` es la cantidad de procesos por equipo: cuatro nodos con `slots=2` permiten hasta `-np 8`. Para dos PC, dejar dos líneas. No publicar IP reales.
+Las IP son ficticias: sustituirlas por las obtenidas con `tailscale ip -4`. Agregar o quitar líneas según la cantidad de equipos participantes. No duplicar nodos ni dejar direcciones de ejemplo.
 
-## 4. Ejecutar
+`slots` establece la capacidad de procesos asignable a cada nodo. Elegir un valor acorde a los recursos del equipo. La cantidad total de procesos no debe superar la suma de los slots ni la altura en píxeles de la imagen.
 
-En todas las PC:
+| Computadoras | Slots por computadora | Procesos para usar todos los slots |
+| ---: | ---: | ---: |
+| 2 | 2 | 4 |
+| 3 | 2 | 6 |
+| 4 | 2 | 8 |
+| N | 2 | 2 × N |
+
+Utilizar un archivo local evita modificar el `hostfile` de ejemplo del repositorio. No publicar archivos con direcciones IP reales; agregar `hostfile.local` a `.git/info/exclude` o a `.gitignore`.
+
+## 6. Verificar el funcionamiento del clúster
+
+**Únicamente en el nodo coordinador**, desde `mpi-integrador`:
+
+Calcular la cantidad de nodos definidos en el archivo:
 
 ```bash
-sudo service tailscaled start && sudo tailscale up && sudo service ssh start
+NP=$(awk 'NF && $1 !~ /^#/ {n++} END {print n+0}' hostfile.local)
+echo "$NP"
 ```
 
-En PC 1, desde `mpi-integrador`:
+Probar el lanzamiento y la comunicación de los procesos MPI (uno por computadora):
 
 ```bash
-ssh -o BatchMode=yes 100.64.0.20 hostname   # verificar SSH
-bash run_cluster.sh 4                       # 1 proceso por equipo
-bash run_cluster.sh 8                       # 2 procesos por equipo
+/opt/mpi-integrador/bin/mpirun \
+    --prefix /opt/mpi-integrador \
+    --hostfile hostfile.local \
+    --map-by node \
+    --mca btl_tcp_if_include tailscale0 \
+    --prtemca oob_tcp_if_include tailscale0 \
+    --wdir /tmp -np "$NP" \
+    /opt/mpi-integrador/bin/python \
+    -c 'from mpi4py import MPI; c=MPI.COMM_WORLD; print("Rank:", c.Get_rank(), "Equipo:", MPI.Get_processor_name(), "Total:", c.allreduce(1))'
 ```
 
-Deben aparecer los nombres de todos los equipos, rank 0 en PC 1 y `Reconstrucción correcta: True`. La imagen queda en PC 1 como `imagen_reconstruida.png`.
+Debe aparecer un proceso por equipo y el valor `Total` debe coincidir con la cantidad de nodos. Los demás equipos no necesitan ejecutar `mpirun`.
 
-| `-np` | Reparto |
-| --- | --- |
-| 2 | 1 por equipo, 2 equipos |
-| 4 | 1 por equipo, 4 equipos |
-| 8 | 2 por equipo, 4 equipos |
+## 7. Ejecutar el proyecto de forma distribuida
 
-`--map-by node` reparte en forma rotativa, así que `-np 6` en cuatro nodos da 2-2-1-1. Si el proyecto está en otra ruta, usar `MPI_REMOTE_DIR='$HOME/tp/mpi-integrador' bash run_cluster.sh 8`. Los argumentos extra van a `main.py`: `bash run_cluster.sh 8 hostfile --level 9`.
-
-## 5. Experimentos
+**Únicamente en el nodo coordinador**, desde `mpi-integrador`:
 
 ```bash
-# Una computadora
-/usr/bin/python3 experiment.py --mode real --procs 1,2,4 --reps 3 --outdir experimento_local
+NP=$(awk 'NF && $1 !~ /^#/ {n++} END {print n+0}' hostfile.local)
 
-# Cuatro computadoras
-/usr/bin/python3 experiment.py --mode real --procs 4,8 --reps 3 --hostfile hostfile --outdir experimento_distribuido
+/opt/mpi-integrador/bin/mpirun \
+    --prefix /opt/mpi-integrador \
+    --hostfile hostfile.local \
+    --map-by node \
+    --mca btl_tcp_if_include tailscale0 \
+    --prtemca oob_tcp_if_include tailscale0 \
+    --wdir /tmp -np "$NP" \
+    bash -c 'cd "$HOME/proyectos/PyLP---Integrador---G-01/mpi-integrador" && exec /opt/mpi-integrador/bin/python main.py --compare'
 ```
 
-Genera `resultados.csv`, `resultados.md`, `speedup.png` y `tiempo.png` con las medianas de las repeticiones. El speedup mide solo la fase de compresión: el Scatter y el Gather mueven los 24 MB de la imagen, así que el tiempo total distribuido puede superar al local.
+El ejemplo utiliza un proceso por computadora. Para utilizar dos por computadora (si todos tienen al menos dos slots), reemplazar `-np "$NP"` por `-np "$((NP * 2))"`. También se puede indicar una cantidad específica de procesos, siempre dentro de la capacidad configurada.
 
-## 6. Problemas frecuentes
+`--map-by node` distribuye los procesos de forma rotativa entre los equipos. El proceso de rank 0 lee la imagen y genera el archivo de salida; debe estar en el coordinador para esta configuración.
 
-| Problema | Solución |
-| --- | --- |
-| SSH pide contraseña | Revisar la clave pública, el usuario y `~/.ssh/config`. |
-| `cd: No such file or directory` en un nodo | Ajustar `MPI_REMOTE_DIR` o repetir el `scp`. |
-| `not enough slots available` | Subir `slots` en el hostfile o bajar `-np`. |
-| MPI se bloquea | Misma serie de Open MPI en todos los equipos y firewall permitiendo Tailscale. |
-| Las IP cambiaron | Actualizar el hostfile y `~/.ssh/config`. |
+Se invoca directamente el entorno virtual porque el script `run_cluster.sh` del repositorio utiliza el Python del sistema. No es necesario modificar el código del proyecto.
 
-Comprobar el intercambio MPI entre nodos, desde PC 1:
+Los parámetros opcionales de `main.py` permiten personalizar la ejecución:
+
+| Parámetro | Función | Valor predeterminado |
+| --- | --- | --- |
+| `--input` | Imagen de entrada | `imagen.jpg` |
+| `--output` | Imagen reconstruida | `imagen_reconstruida.png` |
+| `--level` | Nivel de compresión zlib (0 a 9) | `6` |
+| `--compare` | Comparación con la ejecución secuencial | Activado en el comando de esta guía |
+
+Para conservar los resultados de varias ejecuciones, agregar por ejemplo `--output reconstruida_8.png` después de `--compare`, dentro de las comillas del comando remoto.
+
+## 8. Resultados esperados
+
+El programa muestra la distribución por proceso y equipo, el tamaño de los datos comprimidos, la reducción de tamaño, los tiempos de cada etapa y el speedup de la compresión respecto a la ejecución secuencial.
+
+La integridad de la imagen se confirma mediante:
+
+```text
+Reconstrucción correcta: True
+```
+
+El archivo generado por defecto es `imagen_reconstruida.png`, en el directorio del proyecto del coordinador. El speedup reportado corresponde a la fase de compresión, no al tiempo total del programa.
+
+## 9. Finalizar y volver a ejecutar otro día
+
+### Desconectarse
+
+Una vez finalizada la ejecución MPI, **en todas las computadoras**:
 
 ```bash
-mpirun --hostfile hostfile --map-by node --mca btl_tcp_if_include tailscale0 -np 4 \
-  /usr/bin/python3 -c 'from mpi4py import MPI; c=MPI.COMM_WORLD; print(c.Get_rank(), MPI.Get_processor_name())'
+sudo tailscale down
 ```
 
-Debe imprimir los cuatro ranks con los nombres de los cuatro equipos.
+Opcionalmente, detener SSH si no se necesita para otras tareas:
+
+```bash
+sudo systemctl stop ssh.socket ssh.service
+```
+
+Si el entorno virtual está activo en la terminal, se puede salir con `deactivate`.
+
+### Volver a conectarse
+
+**En todas las computadoras:**
+
+```bash
+sudo systemctl start tailscaled
+sudo tailscale up
+sudo systemctl start ssh.service
+tailscale status
+```
+
+**Únicamente en el nodo coordinador:**
+
+```bash
+cd ~/proyectos/PyLP---Integrador---G-01/mpi-integrador
+```
+
+Repetir el comando del apartado 7. No es necesario activar el entorno virtual manualmente porque se utilizan rutas absolutas.
+
+Las instalaciones, claves SSH, reglas de firewall y configuraciones permanecen guardadas. Si cambia el código, actualizar los archivos en todos los nodos; si cambian las IP o los equipos participantes, actualizar `hostfile.local` y las configuraciones de SSH correspondientes.
+
+## Referencias
+
+- [Instalación de mpi4py](https://mpi4py.readthedocs.io/en/stable/install.html)
+- [Open MPI: lanzamiento mediante SSH](https://docs.open-mpi.org/en/v5.0.x/launching-apps/ssh.html)
+- [Tailscale](https://tailscale.com/kb/)
